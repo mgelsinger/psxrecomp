@@ -5580,7 +5580,12 @@ static void glb_draw_shaded_textured_triangle(int x0,int y0,int u0,int v0,uint32
         for (int i=0;i<3;i++){ col[i*3+0]=(cc[i]&0xFF)/255.0f; col[i*3+1]=((cc[i]>>8)&0xFF)/255.0f; col[i*3+2]=((cc[i]>>16)&0xFF)/255.0f; }
         gpu_textured_triangle(xs,ys,us,vs,col,tp,cx,cy,raw, s_semi_en?s_semi_mode:-1, NULL);
     }
-    if (native_required && s_hd_native_authority) {
+    /* Bank pixels are presentation only (gl_renderer_texture_banks_supported).
+     * Under HD replacement authority a bank triangle is not rasterized into
+     * CPU VRAM: its packet's texture fields name no real VRAM texture, so the
+     * native draw would only sample an unrelated page, at a large cost for
+     * dense mod meshes. Netplay dual-raster keeps its existing behaviour. */
+    if (native_required && s_hd_native_authority && !s_selected_bank_tex) {
         int faithful = native_draw_begin();
         sw_draw_shaded_textured_triangle(x0,y0,u0,v0,c0,x1,y1,u1,v1,c1,x2,y2,u2,v2,c2,cx,cy,tp,raw);
         native_draw_end(faithful);
