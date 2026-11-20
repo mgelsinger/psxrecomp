@@ -21,10 +21,25 @@
 
 namespace {
 constexpr size_t kVramWords = 1024u * 512u;
-constexpr size_t kCompositionBudget = 64u * 1024u * 1024u;
-/* A tiled scene can use dozens of small compositions per frame. The byte
- * budget bounds memory; a sixteen-entry limit thrashed below that budget. */
-constexpr size_t kCompositionCount = 256;
+/* A tiled scene can use dozens of small compositions per frame, and a 4x pack
+ * of a whole race scene (many 1-2 MiB textures) needs several hundred MiB; a
+ * budget smaller than one scene rebuilds every composition every frame, and
+ * each rebuild also re-uploads to GL under a new key. Budget:
+ * PSX_HD_COMPOSITION_MIB (default 1024, 64..16384), matching the GL cache's
+ * PSX_HD_GL_CACHE_MIB. The entry limit only bounds the LRU scan. */
+size_t composition_budget() {
+    static size_t budget;
+    if (!budget) {
+        const char* e = std::getenv("PSX_HD_COMPOSITION_MIB");
+        long mib = e ? std::atol(e) : 1024;
+        if (mib < 64) mib = 64;
+        if (mib > 16384) mib = 16384;
+        budget = static_cast<size_t>(mib) * 1024u * 1024u;
+    }
+    return budget;
+}
+#define kCompositionBudget composition_budget()
+constexpr size_t kCompositionCount = 2048;
 constexpr uint32_t kCompositionDimension = 8192;
 constexpr size_t kMaxParts = 64;
 /* Elective full preload of an installed pack: at most this much decoded RGBA
