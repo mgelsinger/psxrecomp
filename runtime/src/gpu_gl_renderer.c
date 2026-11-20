@@ -6396,8 +6396,13 @@ static int init_gpu_raster(void) {
 
 int gl_renderer_texture_banks_supported(void) {
     /* A trusted title's bank pixels affect GL presentation only. Keep the
-     * existing software @1x VRAM authority during its delay-sync session. */
-    return s_raster_ok && !s_hd_native_authority &&
+     * existing software @1x VRAM authority during its delay-sync session.
+     * HD replacement mode keeps CPU VRAM authoritative the same way: a bank
+     * triangle samples the bank in the presentation surface (the replacement
+     * lookup is skipped for it, see gpu_textured_triangle) and its native
+     * draw goes to CPU VRAM like any other packet, so banks and a loaded
+     * texture pack can be used together. */
+    return s_raster_ok &&
            (!s_cpu_auth_dual || (psx_mod_netplay_is_active() &&
                                 psx_mod_netplay_requires_texture_banks()));
 }
