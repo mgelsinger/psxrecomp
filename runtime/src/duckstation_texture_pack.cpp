@@ -14,6 +14,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -46,7 +47,23 @@ constexpr size_t kMaxRectCache = 256;
 constexpr size_t kMaxDumps = 8192;
 constexpr size_t kMaxDumpQueue = 8;
 constexpr size_t kMaxDecodeQueue = 32;
-constexpr size_t kDefaultBudget = 64u * 1024u * 1024u;
+/* Decoded replacement images kept beyond the pinned preload. A 4x pack of a
+ * race scene decodes to several hundred MiB; a smaller budget re-decodes the
+ * same images every few frames and the compositions built from them are
+ * rebuilt and re-uploaded each time. PSX_HD_DECODE_MIB (default 1024,
+ * 64..16384) sets it; config.yaml's MaxReplacementCacheVRAMUsage may lower it. */
+size_t decode_budget_default() {
+    static size_t budget;
+    if (!budget) {
+        const char* e = std::getenv("PSX_HD_DECODE_MIB");
+        long mib = e ? std::atol(e) : 1024;
+        if (mib < 64) mib = 64;
+        if (mib > 16384) mib = 16384;
+        budget = static_cast<size_t>(mib) * 1024u * 1024u;
+    }
+    return budget;
+}
+#define kDefaultBudget decode_budget_default()
 constexpr size_t kMaxEncoded = 64u * 1024u * 1024u;
 constexpr size_t kMaxSnapshots = 64u * 1024u * 1024u;
 constexpr size_t kMaxPaletteRecords = 8192;
