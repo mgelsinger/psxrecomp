@@ -388,6 +388,10 @@ struct DuckTexturePack {
      * a write touching no marked tile leaves without scanning the caches.
      * Marks are conservative: cleared only when both caches are emptied. */
     std::array<uint64_t, 32> cache_tiles{};
+    /* The same tiles for upload residency (active rects) and page sources
+     * (rects and palette rows), rebuilt from the lists after they change. */
+    std::array<uint64_t, 32> residency_tiles{};
+    bool residency_dirty = true;
     std::shared_ptr<DumpHistory> dump_history = std::make_shared<DumpHistory>();
     DuckTextureConfig config{0,0,0,16,16,128,128,0,0,0,1,0,1,0,0};
     size_t snapshot_bytes = 0, palette_records = 0;
@@ -428,13 +432,13 @@ void add_entry(DuckTexturePack& p, const DuckTextureKey& key, const fs::path& pa
     }
     p.entries.push_back({key, psx_path::utf8(path), false});
 }
-void mark_tiles(DuckTexturePack& p, const Rect& r) {
+void mark_tiles(std::array<uint64_t, 32>& tiles, const Rect& r) {
     if (!r.w || !r.h) return;
     const unsigned x0 = std::min(r.x, 1023u) / 16, x1 = std::min(r.x + r.w - 1, 1023u) / 16;
     const unsigned y0 = std::min(r.y, 511u) / 16, y1 = std::min(r.y + r.h - 1, 511u) / 16;
     uint64_t bits = 0;
     for (unsigned x = x0; x <= x1; ++x) bits |= UINT64_C(1) << x;
-    for (unsigned y = y0; y <= y1; ++y) p.cache_tiles[y] |= bits;
+    for (unsigned y = y0; y <= y1; ++y) tiles[y] |= bits;
 }
 bool tiles_marked(const DuckTexturePack& p, const Rect& r) {
     if (!r.w || !r.h) return false;
@@ -446,8 +450,8 @@ bool tiles_marked(const DuckTexturePack& p, const Rect& r) {
     return false;
 }
 void mark_match_tiles(DuckTexturePack& p, const HdTextureDrawQuery& q, const Rect& deps) {
-    mark_tiles(p, deps);
-    if (q.depth < 2) mark_tiles(p, Rect{q.clut_x, q.clut_y, std::min(q.depth == 0 ? 16u : 256u, 1024u - q.clut_x), 1});
+    mark_tiles(p.cache_tiles, deps);
+    if (q.depth < 2) mark_tiles(p.cache_tiles, Rect{q.clut_x, q.clut_y, std::min(q.depth == 0 ? 16u : 256u, 1024u - q.clut_x), 1});
 }
 uint64_t rect_key(const uint16_t* vram, const Rect& r) {
     return (uint64_t(r.x) | uint64_t(r.y) << 11 | uint64_t(r.w) << 22 | uint64_t(r.h) << 33) ^
@@ -465,7 +469,7 @@ uint64_t cached_hash(DuckTexturePack& p, const HdTextureDrawQuery& q, Rect r) {
     if (p.rect_cache_limit) {
         if (p.rect_cache.size() >= p.rect_cache_limit) p.rect_cache.clear();
         p.rect_cache[rect_key(q.vram, r)] = RectHash{r, value, q.vram};
-        mark_tiles(p, r);
+        mark_tiles(p.cache_tiles, r);
     }
     return value;
 }
@@ -685,6 +689,7 @@ std::shared_ptr<Source> capture_source(DuckTexturePack& p, Rect rect, const uint
         if (!finalize_source(p,*victim)) return {};
         p.uploads.erase(std::remove_if(p.uploads.begin(),p.uploads.end(),[&](const Upload& u) { return u.source == victim; }),p.uploads.end());
         p.pages.erase(std::remove_if(p.pages.begin(),p.pages.end(),[&](const PageSource& u) { return u.source == victim; }),p.pages.end());
+        p.residency_dirty = true;
         p.snapshot_bytes -= victim->words.size()*sizeof(uint16_t); p.sources.pop_front();
         p.match_cache.clear();
     }
@@ -726,7 +731,7 @@ bool record_usage(DuckTexturePack& p, Source& source, Rect global, const HdTextu
         }
     }
     if (p.palette_records >= kMaxPaletteRecords) { p.lifecycle_error = "palette record budget exhausted"; return false; }
-    source.records.push_back(std::move(current)); ++p.palette_records;
+    source.records.push_back(std::move(current)); ++p.palette_records; p.residency_dirty = true;
     source.dump_dirty = true;
     return true;
 }
@@ -919,13 +924,37 @@ void duck_texture_pack_invalidate(DuckTexturePack* p, uint16_t x, uint16_t y, ui
         for (const auto& r : regions) if (r.w && r.h && intersects(x,r)) return true;
         return false;
     };
+    if (p->residency_dirty) {
+        /* Rebuilt only after the upload/page lists changed, not per draw. */
+        p->residency_tiles.fill(0);
+        for (const auto& upload : p->uploads) mark_tiles(p->residency_tiles, upload.active);
+        for (const auto& page : p->pages) {
+            mark_tiles(p->residency_tiles, page.source->rect);
+            for (const auto& record : page.source->records)
+                if (record.depth < 2) mark_tiles(p->residency_tiles, {record.clut_x,record.clut_y,record.palette_size,1});
+        }
+        p->residency_dirty = false;
+    }
     bool hit = false;
-    for (const auto& upload : p->uploads) if (touches(upload.active)) { hit = true; break; }
-    if (!hit) for (const auto& page : p->pages) {
-        if (touches(page.source->rect)) { hit = true; break; }
-        for (const auto& record : page.source->records)
-            if (record.depth < 2 && touches({record.clut_x,record.clut_y,record.palette_size,1})) { hit = true; break; }
+    for (const auto& r : regions) {
+        if (!r.w || !r.h) continue;
+        const unsigned x0 = std::min(r.x, 1023u) / 16, x1 = std::min(r.x + r.w - 1, 1023u) / 16;
+        const unsigned y0 = std::min(r.y, 511u) / 16, y1 = std::min(r.y + r.h - 1, 511u) / 16;
+        uint64_t bits = 0;
+        for (unsigned bx = x0; bx <= x1; ++bx) bits |= UINT64_C(1) << bx;
+        for (unsigned by = y0; by <= y1 && !hit; ++by) if (p->residency_tiles[by] & bits) hit = true;
         if (hit) break;
+    }
+    /* A marked tile only says "maybe": confirm against the exact rects. */
+    if (hit) {
+        hit = false;
+        for (const auto& upload : p->uploads) if (touches(upload.active)) { hit = true; break; }
+        if (!hit) for (const auto& page : p->pages) {
+            if (touches(page.source->rect)) { hit = true; break; }
+            for (const auto& record : page.source->records)
+                if (record.depth < 2 && touches({record.clut_x,record.clut_y,record.palette_size,1})) { hit = true; break; }
+            if (hit) break;
+        }
     }
     /* Cached rect hashes and matches: consult the tile map, not each entry. */
     if (!hit) for (const auto& r : regions) if (tiles_marked(*p, r)) { hit = true; break; }
@@ -956,7 +985,7 @@ void duck_texture_pack_invalidate(DuckTexturePack* p, uint16_t x, uint16_t y, ui
             for (const Rect& fragment : fragments) if (fragment.w && fragment.h)
                 survivors.push_back({upload.source,fragment,upload.splits+1});
         }
-        p->uploads.swap(survivors);
+        p->uploads.swap(survivors); p->residency_dirty = true;
         }
         const size_t pages_before = p->pages.size();
         p->pages.erase(std::remove_if(p->pages.begin(),p->pages.end(),[&](const PageSource& page) {
@@ -966,6 +995,7 @@ void duck_texture_pack_invalidate(DuckTexturePack* p, uint16_t x, uint16_t y, ui
             return false;
         }),p->pages.end());
         released = released || p->pages.size() != pages_before;
+        p->residency_dirty = true;
         for (auto it = p->rect_cache.begin(); it != p->rect_cache.end();)
             it = intersects(it->second.rect,r) ? p->rect_cache.erase(it) : std::next(it);
         drop_matches(*p, r);
@@ -975,13 +1005,13 @@ void duck_texture_pack_invalidate(DuckTexturePack* p, uint16_t x, uint16_t y, ui
     } catch (...) {
         /* Allocation/finalization failure must never preserve stale residency
          * after a native write. Pending immutable observations remain owned. */
-        p->uploads.clear(); p->pages.clear(); p->rect_cache.clear(); p->match_cache.clear(); p->cache_tiles.fill(0);
+        p->uploads.clear(); p->pages.clear(); p->rect_cache.clear(); p->match_cache.clear(); p->cache_tiles.fill(0); p->residency_dirty = true;
     }
 }
 void duck_texture_pack_reset_tracking(DuckTexturePack* p) {
     if (!p) return;
     const bool flushed = duck_texture_pack_flush_dumps(p,nullptr,0) >= 0;
-    p->uploads.clear(); p->pages.clear(); p->copy_updates.clear(); p->copy_pending = false;
+    p->uploads.clear(); p->pages.clear(); p->copy_updates.clear(); p->copy_pending = false; p->residency_dirty = true;
     if (flushed) { p->sources.clear(); p->snapshot_bytes = 0; p->palette_records = 0; }
     p->rect_cache.clear(); p->match_cache.clear(); p->cache_tiles.fill(0); ++p->revision;
 }
@@ -1007,7 +1037,7 @@ int duck_texture_pack_copy_tracking(DuckTexturePack* destination, const DuckText
         for (auto& page : pages) page.source = clone(page.source);
         if (bytes > destination->snapshot_budget || duck_texture_pack_flush_dumps(destination,nullptr,0) < 0) return 0;
         destination->uploads.swap(uploads);
-        destination->pages.swap(pages); destination->sources.swap(sources);
+        destination->pages.swap(pages); destination->sources.swap(sources); destination->residency_dirty = true;
         destination->snapshot_bytes = bytes; destination->palette_records = records;
         if (destination->root == source->root) destination->dump_history = source->dump_history;
         destination->copy_updates.clear(); destination->copy_pending = false;
@@ -1035,14 +1065,14 @@ int duck_texture_pack_track_upload(DuckTexturePack* p, uint16_t x, uint16_t y, u
                 auto merged = capture_source(*p,combined,vram,DUCK_TEXTURE_UPLOAD);
                 if (!merged) return 0;
                 /* The merged source rehashes the earlier write as well. */
-                p->uploads.push_back({merged,combined,0}); drop_matches(*p, combined); return 1;
+                p->uploads.push_back({merged,combined,0}); p->residency_dirty = true; drop_matches(*p, combined); return 1;
             }
         }
         auto captured = capture_source(*p,written,vram,DUCK_TEXTURE_UPLOAD);
         if (!captured) return 0;
         /* A new upload can only change matches whose page or palette
          * intersects it; those are dropped, the rest stay valid. */
-        p->uploads.push_back({captured,written,0});
+        p->uploads.push_back({captured,written,0}); p->residency_dirty = true;
         drop_matches(*p, written); return 1;
     } catch (...) { return 0; }
 }
@@ -1062,6 +1092,7 @@ int duck_texture_pack_begin_copy(DuckTexturePack* p, uint16_t sx, uint16_t sy, u
             p->uploads.erase(std::remove_if(p->uploads.begin(),p->uploads.end(),[&](const Upload& upload) {
                 return contains(upload.active,destination);
             }),p->uploads.end());
+            p->residency_dirty = true;
         }
         duck_texture_pack_invalidate(p,dx,dy,w,h);
         p->copy_destination = destination; p->copy_pending = true;
@@ -1075,7 +1106,7 @@ int duck_texture_pack_end_copy(DuckTexturePack* p, const uint16_t* vram, size_t 
         for (const auto& update : p->copy_updates) {
             auto replacement = capture_source(*p,update.original,vram,DUCK_TEXTURE_UPLOAD);
             if (!replacement) { p->copy_updates.clear(); return 0; }
-            p->uploads.push_back({replacement,update.active,update.splits});
+            p->uploads.push_back({replacement,update.active,update.splits}); p->residency_dirty = true;
         }
         p->copy_updates.clear(); p->match_cache.clear(); ++p->revision;
         return 1;
@@ -1375,7 +1406,7 @@ int duck_texture_pack_dump_draw(DuckTexturePack* p, const HdTextureDrawQuery* q,
             if (existing != p->pages.end()) source = existing->source;
             else {
                 source = capture_source(*p,page,q->vram,DUCK_TEXTURE_PAGE);
-                if (source) p->pages.push_back({source,q->depth,q->clut_x,q->clut_y});
+                if (source) { p->pages.push_back({source,q->depth,q->clut_x,q->clut_y}); p->residency_dirty = true; }
             }
             if (source) changed = record_usage(*p,*source,rect,*q,st != 0);
         }
