@@ -7512,6 +7512,13 @@ static int glb_render_wide_display(uint32_t *out, int pitch, int base_x,
     for (int i = 0; i < WIDE_MAX_SURF; i++)
         if (s_wide_fbo[i] && s_wide_base[i] == base_x) { fbo = s_wide_fbo[i]; break; }
     if (!fbo) return 0;
+    /* Callers size `out` from gr_scale(), which can lag the live surface scale
+     * (dynamic resolution, the render thread's mirrored scale). A row wider
+     * than the caller's pitch means the buffer was sized for a smaller scale:
+     * decline (callers fall back to the canonical present) instead of writing
+     * past it. */
+    if (pitch <= 0 || (size_t)g_wide_w * (size_t)s_out_scale * sizeof(uint32_t) > (size_t)pitch)
+        return 0;
 
     /* Fold any pending CPU->VRAM uploads into the canonical FBO first (uploads
      * are never mirrored to wide, but draws after them are; keep op order) and
