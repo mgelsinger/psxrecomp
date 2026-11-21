@@ -32,6 +32,13 @@ typedef struct GpuHdTextureDiag {
     const char* diagnostic;
     uint64_t pending_dump_sources;
     uint64_t composition_hits, composition_builds, composition_pixels;
+    /* Builds whose signature matched a cached composition except for the hash
+     * of the sampled native VRAM (the guest rewrote those texels), and builds
+     * that only completed a partial composition (more parts decoded). */
+    uint64_t composition_native_rebuilds, composition_partial_rebuilds;
+    /* Host time per draw: whole acquisition, part matching, composition
+     * signature plus cache lookup, and composition builds (nanoseconds). */
+    uint64_t acquire_ns, match_ns, signature_ns, compose_ns;
     uint64_t gl_uploads, gl_evictions;
     uint64_t decoded_images, decode_evictions, decoded_bytes;
 } GpuHdTextureDiag;
