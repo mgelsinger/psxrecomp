@@ -89,6 +89,10 @@ struct DecodedParts {
     ~DecodedParts() { for (auto& pixel : pixels) duck_texture_pixels_release(&pixel); }
 };
 
+uint64_t elapsed_ns(std::chrono::steady_clock::time_point since) {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - since).count());
+}
 void fail(char* error, size_t capacity, const char* message) {
     if (error && capacity) std::snprintf(error, capacity, "%s", message);
 }
@@ -238,6 +242,14 @@ std::shared_ptr<Composition> compose(const HdTextureDrawQuery& query,
         auto oldest = std::min_element(session->compositions.begin(), session->compositions.end(),
             [](const auto& a, const auto& b) { return a->last_use < b->last_use; });
         session->composition_bytes -= (*oldest)->rgba.size(); session->compositions.erase(oldest);
+    }
+    for (const auto& cached : session->compositions) {
+        const auto& s = cached->signature;
+        if (s.size() != signature.size() || s[0] != signature[0] || s[1] != signature[1]) continue;
+        if (s[2] != signature[2] && std::equal(s.begin() + 3, s.end(), signature.begin() + 3)) {
+            ++session->diag.composition_native_rebuilds; break;
+        }
+        if (s == signature) { ++session->diag.composition_partial_rebuilds; break; }
     }
     auto result = std::make_shared<Composition>();
     ++session->diag.composition_builds;
@@ -613,7 +625,10 @@ static int acquire_draw(uint16_t tp, uint16_t cx, uint16_t cy,
     } else {
         try {
             std::array<DuckTextureMatch,kMaxParts> matches{}; size_t count = 0;
-            if (duck_texture_pack_match_parts(session->duck, &query, semi, matches.data(), matches.size(), &count) != HD_TEXTURE_LOOKUP_FOUND || !count) return 0;
+            const auto tm = std::chrono::steady_clock::now();
+            const int found = duck_texture_pack_match_parts(session->duck, &query, semi, matches.data(), matches.size(), &count);
+            session->diag.match_ns += elapsed_ns(tm);
+            if (found != HD_TEXTURE_LOOKUP_FOUND || !count) return 0;
             ++session->diag.matched_draws;
             const auto& match = matches[0];
             if (count == 1 && match.clip_u <= query.u_first && match.clip_v <= query.v_first &&
@@ -635,12 +650,15 @@ static int acquire_draw(uint16_t tp, uint16_t cx, uint16_t cy,
                 image->alpha_mode = match.key.semitransparent ? 3 : 2;
             } else {
                 std::array<uint16_t,256> palette{};
+                const auto ts = std::chrono::steady_clock::now();
                 auto signature = composition_signature(query, matches, count, palette);
                 const uint64_t full_mask = count == 64 ? UINT64_MAX : (UINT64_C(1) << count) - 1;
                 /* An immutable, complete composition already owns all source
                  * pixels. Reuse it even after those decoded PNGs are evicted.
                  * Partial compositions still check for newly ready parts. */
                 lease->composition = find_composition(signature, full_mask);
+                session->diag.signature_ns += elapsed_ns(ts);
+                const auto tc = std::chrono::steady_clock::now();
                 if (!lease->composition) {
                     DecodedParts decoded; size_t ready = 0;
                     for (size_t i = 0; i < count; ++i) {
@@ -649,6 +667,7 @@ static int acquire_draw(uint16_t tp, uint16_t cx, uint16_t cy,
                     }
                     if (!ready) return 0;
                     lease->composition = compose(query, matches, decoded, count, std::move(signature), palette);
+                    session->diag.compose_ns += elapsed_ns(tc);
                 }
                 if (!lease->composition) return 0;
                 const auto& composed = *lease->composition;
@@ -667,11 +686,17 @@ static int acquire_draw(uint16_t tp, uint16_t cx, uint16_t cy,
 }
 extern "C" int gpu_hd_textures_acquire_draw(uint16_t tp, uint16_t cx, uint16_t cy,
     const int limits[4], uint32_t window, int semi, GpuHdTextureImage* image) {
-    return acquire_draw(tp, cx, cy, limits, window, semi, image, false);
+    const auto t0 = std::chrono::steady_clock::now();
+    const int r = acquire_draw(tp, cx, cy, limits, window, semi, image, false);
+    if (session) session->diag.acquire_ns += elapsed_ns(t0);
+    return r;
 }
 extern "C" int gpu_hd_textures_acquire_gl_draw(uint16_t tp, uint16_t cx, uint16_t cy,
     const int limits[4], uint32_t window, int semi, GpuHdTextureImage* image) {
-    return acquire_draw(tp, cx, cy, limits, window, semi, image, true);
+    const auto t0 = std::chrono::steady_clock::now();
+    const int r = acquire_draw(tp, cx, cy, limits, window, semi, image, true);
+    if (session) session->diag.acquire_ns += elapsed_ns(t0);
+    return r;
 }
 extern "C" void gpu_hd_textures_release_image(GpuHdTextureImage* image) {
     if (!image) return;

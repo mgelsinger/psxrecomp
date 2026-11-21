@@ -10777,6 +10777,8 @@ static void handle_hd_textures(int id, const char *json)
              "\"applied_draws\":%llu,\"dumped_textures\":%llu,"
              "\"pending_dump_sources\":%llu,"
              "\"composition_hits\":%llu,\"composition_builds\":%llu,\"composition_pixels\":%llu,"
+             "\"composition_native_rebuilds\":%llu,\"composition_partial_rebuilds\":%llu,"
+             "\"acquire_ns\":%llu,\"match_ns\":%llu,\"signature_ns\":%llu,\"compose_ns\":%llu,"
              "\"gl_uploads\":%llu,\"gl_evictions\":%llu,"
              "\"decoded_images\":%llu,\"decode_evictions\":%llu,\"decoded_bytes\":%llu,"
              "\"diagnostic\":\"%s\"}",
@@ -10792,6 +10794,10 @@ static void handle_hd_textures(int id, const char *json)
              (unsigned long long)info.pending_dump_sources,
              (unsigned long long)info.composition_hits, (unsigned long long)info.composition_builds,
              (unsigned long long)info.composition_pixels,
+             (unsigned long long)info.composition_native_rebuilds,
+             (unsigned long long)info.composition_partial_rebuilds,
+             (unsigned long long)info.acquire_ns, (unsigned long long)info.match_ns,
+             (unsigned long long)info.signature_ns, (unsigned long long)info.compose_ns,
              (unsigned long long)info.gl_uploads, (unsigned long long)info.gl_evictions,
              (unsigned long long)info.decoded_images, (unsigned long long)info.decode_evictions,
              (unsigned long long)info.decoded_bytes, diagnostic_json);
